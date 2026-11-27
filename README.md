@@ -85,7 +85,7 @@ The included unit file expects a dedicated `nexusbot` user:
 
 ```bash
 if ! id -u nexusbot >/dev/null 2>&1; then
-    sudo useradd --system --home /opt/nexusbot-vps --shell /usr/sbin/nologin nexusbot
+    sudo useradd --system --user-group --home /opt/nexusbot-vps --shell /usr/sbin/nologin nexusbot
 fi
 
 sudo chown -R nexusbot:nexusbot /opt/nexusbot-vps
