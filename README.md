@@ -51,6 +51,7 @@ pip install -r requirements.txt
 Copy the example and fill in your own values. **Never commit `.env`.**
 
 ```bash
+cd /opt/nexusbot-vps
 cp .env.example .env
 nano .env
 ```
@@ -84,6 +85,8 @@ ENABLE_JOIN_ALERTS=true
 The included unit file expects a dedicated `nexusbot` user:
 
 ```bash
+cd /opt/nexusbot-vps
+
 if ! id -u nexusbot >/dev/null 2>&1; then
     sudo useradd --system --user-group --home /opt/nexusbot-vps --shell /usr/sbin/nologin nexusbot
 fi
@@ -108,6 +111,25 @@ sudo journalctl -u nexusbot -f
 
 > If you prefer to run as your own user, edit `User=` and `Group=` in `nexusbot.service` and make sure that user owns `/opt/nexusbot-vps`.
 
+### Updating an existing install
+
+```bash
+cd /opt/nexusbot-vps
+sudo systemctl stop nexusbot
+sudo -u nexusbot git pull --ff-only
+sudo -u nexusbot venv/bin/pip install -r requirements.txt
+sudo systemctl start nexusbot
+curl http://127.0.0.1:8000/health
+```
+
+If `nexusbot.service` itself changed, also run:
+
+```bash
+sudo cp /opt/nexusbot-vps/nexusbot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart nexusbot
+```
+
 ---
 
 ## Optional: Nginx + HTTPS
@@ -123,6 +145,7 @@ sudo apt install -y nginx certbot python3-certbot-nginx
 2. Replace `yourbotdomain.com` in `nginx.conf` with your real domain, then install it:
 
 ```bash
+cd /opt/nexusbot-vps
 sudo cp nginx.conf /etc/nginx/sites-available/nexusbot
 sudo ln -sf /etc/nginx/sites-available/nexusbot /etc/nginx/sites-enabled/nexusbot
 sudo nginx -t
