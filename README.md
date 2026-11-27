@@ -240,10 +240,11 @@ pip install -r requirements-dev.txt
 
 cp .env.example .env
 export NEXUSBOT_SKIP_BOT=1
+export PORT=8001   # avoid clashing with the production service on port 8000
 python3 main.py
 ```
 
-The web panel runs at `http://127.0.0.1:8000/admin`.
+The development panel runs at `http://127.0.0.1:8001/admin`.
 
 Useful checks (the dev dependencies include `pyflakes`):
 
