@@ -24,8 +24,12 @@ from db import (
 
 logger = logging.getLogger(__name__)
 
-# Admin Telegram User ID — only this user can access admin functions
-ADMIN_TELEGRAM_ID = int(os.environ.get("ADMIN_TELEGRAM_ID", "8756082851"))
+# Admin Telegram User ID — only this user can access super-admin functions.
+# Set ADMIN_TELEGRAM_ID in .env; 0 disables Telegram super-admin access.
+try:
+    ADMIN_TELEGRAM_ID = int(os.environ.get("ADMIN_TELEGRAM_ID", "0") or 0)
+except ValueError:
+    ADMIN_TELEGRAM_ID = 0
 
 
 # ══════════════════════════════════════════════════════════════════════
