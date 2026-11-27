@@ -1044,7 +1044,7 @@ async def admin_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     demo_list = context.user_data.get("awaiting_demo_media_list")
     if demo_list is not None:
         demo_list.append({
-            "content_type": content_type,
+            "content_type": "apk_demo" if content_type == "apk" else content_type,
             "file_id": file_id,
             "caption": message.caption or "",
             "text_content": ""
@@ -1094,6 +1094,7 @@ async def admin_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # Check if we are waiting for broadcast content
     if context.user_data.get("awaiting_broadcast_content"):
         context.user_data.pop("awaiting_broadcast_content", None)
+        context.user_data.pop("broadcast_text", None)
         context.user_data["broadcast_file_id"] = file_id
         context.user_data["broadcast_type"] = content_type
         context.user_data["broadcast_caption"] = message.caption or ""
@@ -1402,6 +1403,8 @@ async def admin_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         # Check if we are waiting for broadcast text content
         if context.user_data.get("awaiting_broadcast_content"):
             context.user_data.pop("awaiting_broadcast_content", None)
+            context.user_data.pop("broadcast_file_id", None)
+            context.user_data.pop("broadcast_caption", None)
             context.user_data["broadcast_text"] = text
             context.user_data["broadcast_type"] = "text"
 
@@ -1570,6 +1573,11 @@ async def _launch_broadcast(context, chat_id):
             bc_type = "multimedia"
             bc_file_id = None
             bc_caption = None
+            # Drop any stale single-message fields from an earlier flow.
+            context.user_data.pop("broadcast_type", None)
+            context.user_data.pop("broadcast_file_id", None)
+            context.user_data.pop("broadcast_caption", None)
+            context.user_data.pop("broadcast_text", None)
             if send_direct_apk:
                 active_apk = session.query(Content).filter_by(content_type="apk", is_active=True).order_by(Content.id.desc()).first()
                 if active_apk:
@@ -1700,7 +1708,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             caption = context.user_data.pop("pending_caption", "")
 
             new_demo = Content(
-                content_type=content_type,
+                content_type="apk_demo" if content_type == "apk" else content_type,
                 file_id=file_id,
                 file_name=file_name,
                 caption=caption or "Here is your exclusive demo content! 🌸",
@@ -1771,8 +1779,11 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 return
 
             for idx, item in enumerate(demo_list):
+                demo_type = item["content_type"]
+                if demo_type == "apk":
+                    demo_type = "apk_demo"
                 new_demo = Content(
-                    content_type=item["content_type"],
+                    content_type=demo_type,
                     file_id=item["file_id"],
                     file_name="demo_file",
                     caption=item["caption"],
