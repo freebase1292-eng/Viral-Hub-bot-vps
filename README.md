@@ -27,21 +27,24 @@ The bot uses SQLite in WAL mode for fast local storage, long-polling for Telegra
 
 ```bash
 sudo apt update && sudo apt upgrade -y
-sudo apt install -y python3 python3-pip python3-venv git openssl
+sudo apt install -y python3 python3-pip python3-venv git openssl nano
 ```
 
 ### 2. Clone and install
 
 ```bash
 sudo mkdir -p /opt/nexusbot-vps
-sudo chown "$USER":"$USER" /opt/nexusbot-vps
+sudo chown "$(id -u):$(id -g)" /opt/nexusbot-vps
 git clone https://github.com/freebase1292-eng/Viral-Hub-bot-vps.git /opt/nexusbot-vps
 cd /opt/nexusbot-vps
 
 python3 -m venv venv
 source venv/bin/activate
+python3 -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
+
+> `git clone` needs `/opt/nexusbot-vps` to be empty. If you are re-running this on an existing install, use `cd /opt/nexusbot-vps && git pull` instead.
 
 ### 3. Create the `.env` file
 
@@ -69,7 +72,10 @@ ADMIN_SECRET=<output of openssl rand -base64 32>
 SECRET_KEY=<output of openssl rand -hex 32>
 PORT=8000
 COOKIE_SECURE=false
+ENABLE_JOIN_ALERTS=true
 ```
+
+`BOT_TOKEN` must be replaced with the token from [@BotFather](https://t.me/BotFather). `ADMIN_TELEGRAM_ID` is your numeric Telegram user ID (for example, get it from [@userinfobot](https://t.me/userinfobot)).
 
 `COOKIE_SECURE=false` is required when accessing the panel over plain HTTP on an IP address. Set it to `true` only behind HTTPS.
 
@@ -78,17 +84,27 @@ COOKIE_SECURE=false
 The included unit file expects a dedicated `nexusbot` user:
 
 ```bash
-sudo useradd --system --home /opt/nexusbot-vps --shell /usr/sbin/nologin nexusbot
+if ! id -u nexusbot >/dev/null 2>&1; then
+    sudo useradd --system --home /opt/nexusbot-vps --shell /usr/sbin/nologin nexusbot
+fi
+
 sudo chown -R nexusbot:nexusbot /opt/nexusbot-vps
 sudo chmod 600 /opt/nexusbot-vps/.env
 
 sudo cp nexusbot.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now nexusbot
-sudo systemctl status nexusbot
+sudo systemctl status nexusbot --no-pager
 ```
 
 Open `http://YOUR_VPS_IP:8000/admin` and log in with `ADMIN_USERNAME` / `ADMIN_SECRET`.
+
+Check the health endpoint and logs:
+
+```bash
+curl http://127.0.0.1:8000/health
+sudo journalctl -u nexusbot -f
+```
 
 > If you prefer to run as your own user, edit `User=` and `Group=` in `nexusbot.service` and make sure that user owns `/opt/nexusbot-vps`.
 
@@ -96,37 +112,72 @@ Open `http://YOUR_VPS_IP:8000/admin` and log in with `ADMIN_USERNAME` / `ADMIN_S
 
 ## Optional: Nginx + HTTPS
 
-The panel works directly on port 8000, but a reverse proxy is recommended if you have a domain:
+The panel works directly on port 8000, but a reverse proxy is recommended if you have a domain.
+
+1. Install Nginx and Certbot:
+
+```bash
+sudo apt install -y nginx certbot python3-certbot-nginx
+```
+
+2. Replace `yourbotdomain.com` in `nginx.conf` with your real domain, then install it:
 
 ```bash
 sudo cp nginx.conf /etc/nginx/sites-available/nexusbot
-sudo ln -s /etc/nginx/sites-available/nexusbot /etc/nginx/sites-enabled/
-sudo nginx -t && sudo systemctl reload nginx
+sudo ln -sf /etc/nginx/sites-available/nexusbot /etc/nginx/sites-enabled/nexusbot
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+3. Request a certificate (replace the domain with your own):
+
+```bash
 sudo certbot --nginx -d yourbotdomain.com
 ```
 
-Then set `COOKIE_SECURE=true` in `.env` and restart the service.
-
-If you only use the IP, restrict port 8000 with your firewall:
+4. Set `COOKIE_SECURE=true` in `.env`, then restart the service:
 
 ```bash
+sudo systemctl restart nexusbot
+```
+
+---
+
+## Firewall
+
+If you access the panel directly by IP, allow only your admin IP. Replace `YOUR_ADMIN_IP` with your real IP:
+
+```bash
+sudo apt install -y ufw
+sudo ufw allow OpenSSH
 sudo ufw allow from YOUR_ADMIN_IP to any port 8000 proto tcp
 sudo ufw enable
+```
+
+If you use Nginx, allow HTTP/HTTPS instead and keep port 8000 blocked externally:
+
+```bash
+sudo ufw allow 'Nginx Full'
 ```
 
 ---
 
 ## One-time Firebase migration (optional)
 
-The old Firebase importer is still available, but it now requires credentials from the environment:
+The old Firebase importer is still available, but it now requires credentials from the environment. Run it as the `nexusbot` service user so it can write the SQLite database:
 
 ```bash
-export FIREBASE_URL="https://your-project-default-rtdb.firebaseio.com"
-export FIREBASE_SECRET="your-firebase-database-secret"
-python3 migrate_firebase.py
+sudo systemctl stop nexusbot
+
+sudo -u nexusbot bash -c 'cd /opt/nexusbot-vps && \
+    FIREBASE_URL="https://your-project-default-rtdb.firebaseio.com" \
+    FIREBASE_SECRET="your-firebase-database-secret" \
+    venv/bin/python migrate_firebase.py'
+
+sudo systemctl start nexusbot
 ```
 
-Remove the environment variables and delete the Firebase secret after migrating. The bot itself no longer uses Firebase.
+Remove the Firebase secret from your shell/history after migrating. The bot itself no longer uses Firebase.
 
 ---
 
@@ -154,18 +205,27 @@ Remove the environment variables and delete the Firebase secret after migrating.
 
 ## Local development / testing
 
+Create a separate development clone so you do not overwrite the production `.env` or database:
+
 ```bash
+git clone https://github.com/freebase1292-eng/Viral-Hub-bot-vps.git nexusbot-dev
+cd nexusbot-dev
+
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements-dev.txt
+
 cp .env.example .env
-# Fill in BOT_TOKEN, or disable Telegram for web-only tests:
 export NEXUSBOT_SKIP_BOT=1
 python3 main.py
 ```
 
 The web panel runs at `http://127.0.0.1:8000/admin`.
 
-Useful checks:
+Useful checks (the dev dependencies include `pyflakes`):
 
 ```bash
+source venv/bin/activate
 python3 -m py_compile *.py
 python3 -m pyflakes *.py
 ```
@@ -183,4 +243,6 @@ python3 -m pyflakes *.py
 | `templates.py` | Embedded Jinja templates (zero-folder deploy) |
 | `nexusbot.service` | systemd unit |
 | `nginx.conf` | Optional reverse-proxy config |
+| `requirements.txt` | Production Python dependencies |
+| `requirements-dev.txt` | Production dependencies plus `pyflakes` |
 | `migrate_firebase.py` | Optional one-time Firebase importer |
