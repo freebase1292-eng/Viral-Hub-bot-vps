@@ -4,9 +4,12 @@ Designed for high-concurrency VPS deployments (100k+ members).
 Sub-millisecond queries, zero network overhead, fully persistent on NVMe SSD.
 """
 import os
+import json
 import sqlite3
 import threading
 from datetime import datetime
+
+from werkzeug.security import generate_password_hash, check_password_hash
 
 DB_PATH = os.environ.get("SQLITE_DB_PATH", "nexusbot.db")
 _local = threading.local()
@@ -51,10 +54,92 @@ def format_date(dt):
 
 
 # ══════════════════════════════════════════════════════════════════════
+# QUERY EXPRESSION HELPERS
+# ══════════════════════════════════════════════════════════════════════
+
+class Criterion:
+    """A parameterized SQL expression for the lightweight query layer."""
+    def __init__(self, sql, params=None):
+        self.sql = sql
+        self.params = list(params or [])
+
+    def __or__(self, other):
+        return Criterion(f"({self.sql} OR {other.sql})", self.params + other.params)
+
+    def __and__(self, other):
+        return Criterion(f"({self.sql} AND {other.sql})", self.params + other.params)
+
+    def __str__(self):
+        return self.sql
+
+
+class OrderClause:
+    """An ORDER BY column + direction."""
+    def __init__(self, name, direction):
+        self.name = name
+        self.direction = direction
+
+    def __str__(self):
+        return f"{self.name} {self.direction}"
+
+
+class Column:
+    """Class-level column reference supporting SQLAlchemy-style expressions."""
+    def __init__(self, name):
+        self.name = name
+
+    def __eq__(self, value):
+        return Criterion(f"{self.name} = ?", [value])
+
+    def __ne__(self, value):
+        return Criterion(f"{self.name} != ?", [value])
+
+    def __lt__(self, value):
+        return Criterion(f"{self.name} < ?", [value])
+
+    def __le__(self, value):
+        return Criterion(f"{self.name} <= ?", [value])
+
+    def __gt__(self, value):
+        return Criterion(f"{self.name} > ?", [value])
+
+    def __ge__(self, value):
+        return Criterion(f"{self.name} >= ?", [value])
+
+    def like(self, pattern):
+        return Criterion(f"{self.name} LIKE ?", [pattern])
+
+    def ilike(self, pattern):
+        # SQLite's LIKE is case-insensitive for ASCII by default.
+        return Criterion(f"{self.name} LIKE ?", [pattern])
+
+    def desc(self):
+        return OrderClause(self.name, "DESC")
+
+    def asc(self):
+        return OrderClause(self.name, "ASC")
+
+    def __str__(self):
+        return self.name
+
+
+# ══════════════════════════════════════════════════════════════════════
 # MODELS
 # ══════════════════════════════════════════════════════════════════════
 
 class User:
+    id = Column("id")
+    username = Column("username")
+    first_name = Column("first_name")
+    last_name = Column("last_name")
+    language_code = Column("language_code")
+    joined_at = Column("joined_at")
+    last_active = Column("last_active")
+    is_banned = Column("is_banned")
+    streak_count = Column("streak_count")
+    streak_last_date = Column("streak_last_date")
+    downloaded_apk = Column("downloaded_apk")
+
     def __init__(self, **kwargs):
         self.id = int(kwargs["id"]) if kwargs.get("id") is not None else None
         self.username = kwargs.get("username")
@@ -92,6 +177,21 @@ class User:
 
 
 class Content:
+    id = Column("id")
+    content_type = Column("content_type")
+    file_id = Column("file_id")
+    file_name = Column("file_name")
+    version = Column("version")
+    changelog = Column("changelog")
+    caption = Column("caption")
+    text_content = Column("text_content")
+    is_active = Column("is_active")
+    is_demo = Column("is_demo")
+    order_index = Column("order_index")
+    created_at = Column("created_at")
+    link_url = Column("link_url")
+    link_text = Column("link_text")
+
     def __init__(self, **kwargs):
         self.id = int(kwargs["id"]) if kwargs.get("id") is not None else None
         self.content_type = kwargs.get("content_type")
@@ -102,6 +202,7 @@ class Content:
         self.caption = kwargs.get("caption")
         self.text_content = kwargs.get("text_content")
         self.is_active = bool(kwargs.get("is_active", True))
+        self.is_demo = bool(kwargs.get("is_demo", False))
         self.order_index = int(kwargs.get("order_index", 0))
         self.created_at = parse_date(kwargs.get("created_at")) or datetime.utcnow()
         self.link_url = kwargs.get("link_url")
@@ -118,6 +219,7 @@ class Content:
             "caption": self.caption,
             "text_content": self.text_content,
             "is_active": int(self.is_active),
+            "is_demo": int(self.is_demo),
             "order_index": self.order_index,
             "created_at": format_date(self.created_at),
             "link_url": self.link_url,
@@ -126,6 +228,22 @@ class Content:
 
 
 class Broadcast:
+    id = Column("id")
+    message_type = Column("message_type")
+    file_id = Column("file_id")
+    caption = Column("caption")
+    content_text = Column("content_text")
+    has_apk_button = Column("has_apk_button")
+    apk_button_text = Column("apk_button_text")
+    link_url = Column("link_url")
+    link_text = Column("link_text")
+    status = Column("status")
+    sent_count = Column("sent_count")
+    failed_count = Column("failed_count")
+    total_users = Column("total_users")
+    created_at = Column("created_at")
+    completed_at = Column("completed_at")
+
     def __init__(self, **kwargs):
         self.id = int(kwargs["id"]) if kwargs.get("id") is not None else None
         self.message_type = kwargs.get("message_type")
@@ -164,6 +282,12 @@ class Broadcast:
 
 
 class Analytics:
+    id = Column("id")
+    user_id = Column("user_id")
+    event = Column("event")
+    timestamp = Column("timestamp")
+    metadata_ = Column("metadata_")
+
     def __init__(self, **kwargs):
         self.id = int(kwargs["id"]) if kwargs.get("id") is not None else None
         self.user_id = int(kwargs["user_id"]) if kwargs.get("user_id") is not None else None
@@ -177,11 +301,20 @@ class Analytics:
             "user_id": self.user_id,
             "event": self.event,
             "timestamp": format_date(self.timestamp),
-            "metadata_": self.metadata_
+            "metadata_": json.dumps(self.metadata_) if isinstance(self.metadata_, (dict, list)) else self.metadata_
         }
 
 
 class SubAdmin:
+    telegram_id = Column("telegram_id")
+    name = Column("name")
+    username = Column("username")
+    password = Column("password")
+    role = Column("role")
+    added_by = Column("added_by")
+    added_at = Column("added_at")
+    is_active = Column("is_active")
+
     def __init__(self, **kwargs):
         self.telegram_id = int(kwargs["telegram_id"]) if kwargs.get("telegram_id") is not None else None
         self.name = kwargs.get("name")
@@ -229,6 +362,10 @@ class SQLiteQuery:
 
     def filter(self, *criterion):
         for c in criterion:
+            if isinstance(c, Criterion):
+                self._where.append(c.sql)
+                self._params.extend(c.params)
+                continue
             c_str = str(c)
             if "==" in c_str:
                 parts = c_str.split("==")
@@ -251,6 +388,9 @@ class SQLiteQuery:
 
     def order_by(self, *args):
         for a in args:
+            if isinstance(a, OrderClause):
+                self._order_by.append(f"{a.name} {a.direction}")
+                continue
             a_str = str(a).lower()
             if "desc" in a_str:
                 col = a_str.replace(".desc()", "").replace(" desc", "").split(".")[-1].strip()
@@ -293,7 +433,10 @@ class SQLiteQuery:
         sql = self._build_sql("*")
         conn = get_connection()
         rows = conn.execute(sql, self._params).fetchall()
-        return [self.model_class(**dict(r)) for r in rows]
+        objects = [self.model_class(**dict(r)) for r in rows]
+        for obj in objects:
+            self.session._track(obj)
+        return objects
 
     def first(self):
         self.limit(1)
@@ -318,14 +461,40 @@ class SQLiteQuery:
 class SQLiteSession:
     def __init__(self):
         self.dirty_adds = []
+        self._tracked = {}
+        self._snapshots = {}
+
+    @staticmethod
+    def _pk_col(model_class):
+        return "telegram_id" if model_class == SubAdmin else "id"
+
+    def _key(self, obj):
+        table = TABLE_MAP[obj.__class__]
+        pk_val = getattr(obj, self._pk_col(obj.__class__), None)
+        if pk_val is None:
+            return None
+        return (table, pk_val)
+
+    @staticmethod
+    def _snapshot(obj):
+        data = obj.to_dict() if hasattr(obj, "to_dict") else dict(obj.__dict__)
+        return json.dumps(data, sort_keys=True, default=str)
+
+    def _track(self, obj):
+        key = self._key(obj)
+        if key is not None:
+            self._tracked[key] = obj
+            self._snapshots[key] = self._snapshot(obj)
 
     def get(self, model_class, ident):
         table = TABLE_MAP[model_class]
-        pk_col = "telegram_id" if model_class == SubAdmin else "id"
+        pk_col = self._pk_col(model_class)
         conn = get_connection()
         row = conn.execute(f"SELECT * FROM {table} WHERE {pk_col} = ?", (ident,)).fetchone()
         if row:
-            return model_class(**dict(row))
+            obj = model_class(**dict(row))
+            self._track(obj)
+            return obj
         return None
 
     def query(self, model_class):
@@ -334,39 +503,76 @@ class SQLiteSession:
     def add(self, obj):
         if obj not in self.dirty_adds:
             self.dirty_adds.append(obj)
+        self._track(obj)
 
     def delete(self, obj):
         table = TABLE_MAP[obj.__class__]
-        pk_col = "telegram_id" if isinstance(obj, SubAdmin) else "id"
+        pk_col = self._pk_col(obj.__class__)
         pk_val = getattr(obj, pk_col)
         conn = get_connection()
         with conn:
             conn.execute(f"DELETE FROM {table} WHERE {pk_col} = ?", (pk_val,))
+        key = self._key(obj)
+        self._tracked.pop(key, None)
 
     def commit(self):
         conn = get_connection()
+        # Only write objects that were explicitly added or actually changed.
+        # Writing every fetched object on each commit can overwrite newer
+        # data written by another request/thread.
+        pending = []
+        seen = set()
+        for obj in self.dirty_adds:
+            pending.append(obj)
+            seen.add(id(obj))
+        for key, obj in self._tracked.items():
+            if id(obj) in seen:
+                continue
+            if self._snapshots.get(key) != self._snapshot(obj):
+                pending.append(obj)
+                seen.add(id(obj))
+
         with conn:
-            for obj in self.dirty_adds:
+            for obj in pending:
                 table = TABLE_MAP[obj.__class__]
                 data = obj.to_dict() if hasattr(obj, "to_dict") else obj.__dict__
                 cols = list(data.keys())
                 placeholders = ", ".join(["?"] * len(cols))
                 col_names = ", ".join(cols)
-                values = list(data.values())
+                values = [
+                    json.dumps(v) if isinstance(v, (dict, list)) else v
+                    for v in data.values()
+                ]
                 sql = f"INSERT OR REPLACE INTO {table} ({col_names}) VALUES ({placeholders})"
                 cursor = conn.execute(sql, values)
                 if getattr(obj, "id", None) is None and cursor.lastrowid:
                     obj.id = cursor.lastrowid
+
         self.dirty_adds.clear()
+        # Refresh tracked keys/snapshots after inserts (an auto-increment id
+        # may have just been assigned).
+        tracked = {}
+        snapshots = {}
+        for obj in list(self._tracked.values()) + pending:
+            key = self._key(obj)
+            if key is not None:
+                tracked[key] = obj
+                snapshots[key] = self._snapshot(obj)
+        self._tracked = tracked
+        self._snapshots = snapshots
 
     def flush(self):
         self.commit()
 
     def rollback(self):
         self.dirty_adds.clear()
+        self._tracked.clear()
+        self._snapshots.clear()
 
     def close(self):
         self.dirty_adds.clear()
+        self._tracked.clear()
+        self._snapshots.clear()
 
     def get_user_ids(self, only_active=True):
         conn = get_connection()
@@ -424,13 +630,18 @@ def list_sub_admins():
 
 
 def add_sub_admin(telegram_id: int, name: str, username: str, password: str, added_by: int = None):
+    """Create or update a sub-admin. Passwords are always stored hashed."""
+    if not password:
+        import secrets
+        password = secrets.token_urlsafe(12)
+    password_hash = generate_password_hash(password)
     conn = get_connection()
     with conn:
         conn.execute("""
             INSERT OR REPLACE INTO sub_admins (
                 telegram_id, name, username, password, role, added_by, added_at, is_active
             ) VALUES (?, ?, ?, ?, 'admin', ?, ?, 1)
-        """, (telegram_id, name, username, password, added_by, datetime.utcnow().isoformat()))
+        """, (telegram_id, name, username, password_hash, added_by, datetime.utcnow().isoformat()))
 
 
 def remove_sub_admin(telegram_id: int):
@@ -440,12 +651,37 @@ def remove_sub_admin(telegram_id: int):
 
 
 def verify_sub_admin(username: str, password: str):
+    """Verify a sub-admin login, transparently upgrading old plaintext rows."""
+    if not username or password is None:
+        return None
     conn = get_connection()
     row = conn.execute(
-        "SELECT * FROM sub_admins WHERE username = ? AND password = ? AND is_active = 1",
-        (username, password)
+        "SELECT * FROM sub_admins WHERE username = ? AND is_active = 1",
+        (username,)
     ).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+
+    stored = row["password"] or ""
+    valid = False
+    try:
+        valid = bool(stored) and check_password_hash(stored, password)
+    except (ValueError, TypeError):
+        valid = False
+
+    if not valid and stored and stored == password:
+        # Legacy plaintext row: upgrade it immediately after a valid login.
+        new_hash = generate_password_hash(password)
+        with conn:
+            conn.execute(
+                "UPDATE sub_admins SET password = ? WHERE telegram_id = ?",
+                (new_hash, row["telegram_id"])
+            )
+        data = dict(row)
+        data["password"] = new_hash
+        return data
+
+    return dict(row) if valid else None
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -466,20 +702,28 @@ def fb_request(method, path, data=None, timeout=10):
                     return get_sub_admin(int(tid))
                 return verify_sub_admin(tid, "")
         elif method in ("PUT", "POST"):
-            if "is_active" in path:
-                tid = path.split("/")[1]
-                if tid.isdigit():
-                    remove_sub_admin(int(tid))
+            if path.startswith("sub_admin_auth/"):
+                username = path.split("/", 1)[1]
+                if data and data.get("password"):
+                    conn = get_connection()
+                    with conn:
+                        conn.execute(
+                            "UPDATE sub_admins SET password = ? WHERE username = ?",
+                            (generate_password_hash(data["password"]), username)
+                        )
                 return True
             if data and isinstance(data, dict):
                 tid = data.get("telegram_id")
                 if tid:
-                    add_sub_admin(
-                        int(tid),
-                        data.get("name", "Admin"),
-                        data.get("username", ""),
-                        data.get("password", "")
-                    )
+                    if data.get("is_active") is False:
+                        remove_sub_admin(int(tid))
+                    else:
+                        add_sub_admin(
+                            int(tid),
+                            data.get("name", "Admin"),
+                            data.get("username", ""),
+                            data.get("password", "")
+                        )
                 return True
     return None
 
@@ -521,6 +765,7 @@ def init_db():
             caption TEXT,
             text_content TEXT,
             is_active INTEGER DEFAULT 1,
+            is_demo INTEGER DEFAULT 0,
             order_index INTEGER DEFAULT 0,
             created_at TEXT,
             link_url TEXT,
@@ -528,6 +773,16 @@ def init_db():
         );
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_contents_active ON contents(is_active, order_index);")
+
+        # Lightweight migrations for databases created by older versions.
+        def ensure_column(table, column, ddl):
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+        ensure_column("contents", "is_demo", "INTEGER DEFAULT 0")
+        ensure_column("contents", "link_url", "TEXT")
+        ensure_column("contents", "link_text", "TEXT")
 
         conn.execute("""
         CREATE TABLE IF NOT EXISTS broadcasts (

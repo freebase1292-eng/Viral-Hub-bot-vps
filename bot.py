@@ -5,8 +5,7 @@ Telegram admin control panel into one file for easy deployment.
 """
 import logging
 import os
-import random
-import string
+import secrets
 import asyncio
 from datetime import datetime, date
 
@@ -20,7 +19,7 @@ from telegram.error import BadRequest, TelegramError
 
 from db import (
     Session, User, Analytics, Content, Broadcast,
-    BotConfig, get_config, set_config, fb_request
+    get_config, set_config, fb_request, add_sub_admin
 )
 
 logger = logging.getLogger(__name__)
@@ -41,6 +40,8 @@ def queue_admin_join_alert(user_tg):
     """Enqueues an alert instantly in 0.0001ms without blocking the user."""
     global _alert_queue
     if not ADMIN_TELEGRAM_ID:
+        return
+    if os.environ.get("ENABLE_JOIN_ALERTS", "true").lower() != "true":
         return
     if _alert_queue is None:
         _alert_queue = asyncio.Queue()
@@ -299,27 +300,63 @@ def admin_panel_keyboard(demo_on: bool = True, bot_active: bool = True, role: st
 # CONTENT DELIVERY
 # ══════════════════════════════════════════════════════════════════════
 
-async def deliver_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def _send_text_markdown(bot, chat_id, text, reply_markup=None):
+    """Send text with Markdown, retrying as plain text if the Markdown is invalid."""
+    try:
+        return await bot.send_message(
+            chat_id=chat_id, text=text,
+            parse_mode=ParseMode.MARKDOWN, reply_markup=reply_markup,
+        )
+    except BadRequest as e:
+        if "parse" not in str(e).lower():
+            raise
+        return await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+
+
+async def _send_media_markdown(method, **kwargs):
+    """Send media with Markdown, retrying without it if a caption is invalid."""
+    try:
+        return await method(**kwargs)
+    except BadRequest as e:
+        if "parse" in str(e).lower() and "parse_mode" in kwargs:
+            kwargs.pop("parse_mode")
+            return await method(**kwargs)
+        raise
+
+
+def _content_link_markup(item):
+    if not item.link_url:
+        return None
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(item.link_text or "🔗 Open Link", url=item.link_url)]
+    ])
+
+
+async def deliver_content(update: Update, context: ContextTypes.DEFAULT_TYPE, demo_only: bool = False):
     """
-    Deliver all active content to the user in order.
-    Order: text → image(s) → video(s) → voice → link(s) → APK (at the end).
+    Deliver active content to the user.
+
+    demo_only=False -> general content shown on /start.
+    demo_only=True  -> the demo sequence shown by "See Demo".
     """
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id
+
+    if await _block_banned(update):
+        return
 
     session = Session()
     try:
         user = session.get(User, user_id)
         if not user:
+            await context.bot.send_message(chat_id=chat_id, text="⚠️ Use /start first!")
             return
 
         user.last_active = datetime.utcnow()
 
-        # Log analytics
-        session.add(Analytics(user_id=user_id, event="content_view"))
+        session.add(Analytics(user_id=user_id, event="demo_view" if demo_only else "content_view"))
         session.commit()
 
-        # Fetch all active content ordered by type priority and order_index
         contents = (
             session.query(Content)
             .filter_by(is_active=True)
@@ -327,99 +364,131 @@ async def deliver_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
             .all()
         )
 
-        # Separate active APK for the button
+        if demo_only:
+            if get_config("demo_enabled", "true").lower() != "true":
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="🌸 Demo content is temporarily unavailable. Please check back soon!",
+                )
+                return
+            items = [c for c in contents if c.is_demo or c.content_type == "apk_demo"]
+        else:
+            items = [c for c in contents if not c.is_demo and c.content_type != "apk_demo"]
+
         active_apk = next((c for c in contents if c.content_type == "apk"), None)
 
-        # Check if demo content delivery is enabled
-        demo_enabled = get_config("demo_enabled", "true").lower() == "true"
-
-        # Smooth UX: typing indicator before content arrives
         await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
-        # Deliver each piece in order if demo is ON
-        for item in contents:
-            if not demo_enabled and item.content_type != "apk":
-                continue  # Skip general content/demo items if demo toggle is OFF
+        for item in items:
+            if item.content_type == "apk":
+                continue
 
             try:
+                reply_markup = _content_link_markup(item)
+
                 if item.content_type == "text":
-                    msg = await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=item.text_content or item.caption or "—",
-                        parse_mode=ParseMode.MARKDOWN,
+                    msg = await _send_text_markdown(
+                        context.bot, chat_id,
+                        item.text_content or item.caption or "—",
+                        reply_markup=reply_markup,
                     )
                     track_message(context, msg)
 
                 elif item.content_type == "image":
-                    msg = await context.bot.send_photo(
-                        chat_id=chat_id,
-                        photo=item.file_id,
+                    msg = await _send_media_markdown(
+                        context.bot.send_photo,
+                        chat_id=chat_id, photo=item.file_id,
                         caption=item.caption or "",
                         parse_mode=ParseMode.MARKDOWN,
+                        reply_markup=reply_markup,
+                    )
+                    track_message(context, msg)
+
+                elif item.content_type == "animation":
+                    msg = await _send_media_markdown(
+                        context.bot.send_animation,
+                        chat_id=chat_id, animation=item.file_id,
+                        caption=item.caption or "",
+                        parse_mode=ParseMode.MARKDOWN,
+                        reply_markup=reply_markup,
+                    )
+                    track_message(context, msg)
+
+                elif item.content_type == "sticker":
+                    msg = await context.bot.send_sticker(
+                        chat_id=chat_id, sticker=item.file_id,
+                        reply_markup=reply_markup,
                     )
                     track_message(context, msg)
 
                 elif item.content_type == "video":
-                    msg = await context.bot.send_video(
-                        chat_id=chat_id,
-                        video=item.file_id,
+                    msg = await _send_media_markdown(
+                        context.bot.send_video,
+                        chat_id=chat_id, video=item.file_id,
                         caption=item.caption or "",
                         parse_mode=ParseMode.MARKDOWN,
                         supports_streaming=True,
+                        reply_markup=reply_markup,
                     )
                     track_message(context, msg)
 
                 elif item.content_type == "voice":
                     msg = await context.bot.send_voice(
-                        chat_id=chat_id,
-                        voice=item.file_id,
+                        chat_id=chat_id, voice=item.file_id,
                         caption=item.caption or "",
+                        reply_markup=reply_markup,
                     )
                     track_message(context, msg)
 
                 elif item.content_type == "audio":
                     msg = await context.bot.send_audio(
-                        chat_id=chat_id,
-                        audio=item.file_id,
+                        chat_id=chat_id, audio=item.file_id,
                         caption=item.caption or "",
+                        reply_markup=reply_markup,
                     )
                     track_message(context, msg)
 
-                elif item.content_type == "apk":
-                    continue
-
-                elif item.content_type == "apk_demo":
-                    await send_apk_to_user(update, context)
+                elif item.content_type in ("document", "apk_demo"):
+                    if item.content_type == "apk_demo":
+                        await send_apk_to_user(update, context)
+                    else:
+                        msg = await _send_media_markdown(
+                            context.bot.send_document,
+                            chat_id=chat_id, document=item.file_id,
+                            caption=item.caption or "",
+                            parse_mode=ParseMode.MARKDOWN,
+                            reply_markup=reply_markup,
+                        )
+                        track_message(context, msg)
 
                 elif item.content_type == "link":
+                    url = item.link_url or item.text_content
+                    if not url:
+                        continue
                     link_kb = InlineKeyboardMarkup([
-                        [InlineKeyboardButton(item.link_text or "🔗 Open Link", url=item.link_url or item.text_content)]
+                        [InlineKeyboardButton(item.link_text or "🔗 Open Link", url=url)]
                     ])
-                    msg = await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=item.caption or "🔗 *Click the button below:*",
-                        parse_mode=ParseMode.MARKDOWN,
+                    msg = await _send_text_markdown(
+                        context.bot, chat_id,
+                        item.caption or "🔗 *Click the button below:*",
                         reply_markup=link_kb,
                     )
                     track_message(context, msg)
-                    continue
-
-                if item.link_url:
-                    link_kb = InlineKeyboardMarkup([
-                        [InlineKeyboardButton(item.link_text or "🔗 Open Link", url=item.link_url)]
-                    ])
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text="🔗 *Related link:*",
-                        parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=link_kb,
-                    )
 
             except Exception as e:
                 logger.error(f"Error sending content item {item.id}: {e}")
                 continue
 
-        if active_apk and not user.downloaded_apk:
+        if demo_only:
+            closing = get_config("demo_closing_text", "")
+            if closing:
+                closing = closing.replace("{name}", user.get_display_name())
+                try:
+                    msg = await _send_text_markdown(context.bot, chat_id, closing)
+                    track_message(context, msg)
+                except Exception as e:
+                    logger.error(f"Error sending demo closing message: {e}")
+        elif active_apk and not user.downloaded_apk:
             total_downloads = session.query(Analytics).filter_by(event="apk_download").count()
             simple_reminder = (
                 f"📱 *{active_apk.file_name or 'App'}*\n"
@@ -430,6 +499,10 @@ async def deliver_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chat_id=chat_id,
                 text=simple_reminder,
                 parse_mode=ParseMode.MARKDOWN,
+                reply_markup=content_keyboard(
+                    active_apk.version,
+                    get_config("apk_button_text", "Download APK"),
+                ),
             )
             track_message(context, reminder_msg)
 
@@ -443,6 +516,9 @@ async def send_apk_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send the latest APK file to the user with social proof and install guide."""
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id
+
+    if await _block_banned(update):
+        return
 
     session = Session()
     try:
@@ -464,14 +540,6 @@ async def send_apk_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         total_downloads = session.query(Analytics).filter_by(event="apk_download").count()
 
-        if user:
-            if not user.downloaded_apk:
-                user.downloaded_apk = True
-            user.last_active = datetime.utcnow()
-        session.add(Analytics(user_id=user_id, event="apk_download",
-                              metadata_={"version": active_apk.version}))
-        session.commit()
-
         social_proof = f"👥 *{total_downloads + 1} users* have downloaded this APK"
         caption_parts = [
             f"📱 *{active_apk.file_name or 'App'}*",
@@ -483,18 +551,31 @@ async def send_apk_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         app_icon_id = get_config("apk_icon_file_id", "")
         if app_icon_id:
             try:
-                icon_msg = await context.bot.send_photo(
-                    chat_id=chat_id, photo=app_icon_id,
-                    caption="📦 *Preparing your download...*",
-                    parse_mode=ParseMode.MARKDOWN
-                )
+                icon_type = get_config("apk_icon_type", "image")
+                if icon_type == "sticker":
+                    icon_msg = await context.bot.send_sticker(
+                        chat_id=chat_id, sticker=app_icon_id
+                    )
+                elif icon_type == "animation":
+                    icon_msg = await context.bot.send_animation(
+                        chat_id=chat_id, animation=app_icon_id,
+                        caption="📦 *Preparing your download...*",
+                        parse_mode=ParseMode.MARKDOWN,
+                    )
+                else:
+                    icon_msg = await context.bot.send_photo(
+                        chat_id=chat_id, photo=app_icon_id,
+                        caption="📦 *Preparing your download...*",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
                 track_message(context, icon_msg)
             except Exception:
                 pass
 
         await context.bot.send_chat_action(chat_id=chat_id, action="upload_document")
 
-        doc_msg = await context.bot.send_document(
+        doc_msg = await _send_media_markdown(
+            context.bot.send_document,
             chat_id=chat_id,
             document=active_apk.file_id,
             caption=caption,
@@ -503,7 +584,24 @@ async def send_apk_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         track_message(context, doc_msg)
 
+        # Only record the download after Telegram accepted the document.
+        if user:
+            user.downloaded_apk = True
+            user.last_active = datetime.utcnow()
+        session.add(Analytics(user_id=user_id, event="apk_download",
+                              metadata_={"version": active_apk.version}))
+        session.commit()
+
+        guide = get_config("install_guide_text", "").strip()
+        if guide:
+            try:
+                guide_msg = await _send_text_markdown(context.bot, chat_id, guide)
+                track_message(context, guide_msg)
+            except Exception as guide_err:
+                logger.warning(f"Could not send install guide: {guide_err}")
+
     except Exception as e:
+        session.rollback()
         logger.error(f"Error in send_apk_to_user: {e}", exc_info=True)
         err_msg = await context.bot.send_message(chat_id=chat_id, text="❌ Couldn't send the APK. Please try again.")
         track_message(context, err_msg)
@@ -520,7 +618,22 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_tg = update.effective_user
     chat_id = update.effective_chat.id
 
-    # Check maintenance mode
+    # --- ADMIN FLOW: Show Admin Panel directly (even during maintenance) ---
+    if is_admin(user_tg.id):
+        text, keyboard = get_admin_panel_details(user_id=user_tg.id)
+        await update.message.reply_text(
+            text,
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=keyboard
+        )
+        return
+
+    # --- BANNED USER FLOW ---
+    if is_user_banned(user_tg.id):
+        await update.message.reply_text("🚫 Your access to this bot has been revoked.")
+        return
+
+    # --- MAINTENANCE FLOW ---
     if get_config("bot_enabled", "true").lower() != "true":
         maint_msg = get_config(
             "maintenance_message",
@@ -531,16 +644,6 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     session = Session()
     try:
-        # --- ADMIN FLOW: Show Admin Panel directly ---
-        if is_admin(user_tg.id):
-            text, keyboard = get_admin_panel_details(user_id=user_tg.id)
-            await update.message.reply_text(
-                text,
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=keyboard
-            )
-            return
-
         # --- USER FLOW ---
         user = session.get(User, user_tg.id)
         is_new = user is None
@@ -577,16 +680,37 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         session.commit()
 
-        # Dock the persistent custom Reply Keyboard at the bottom of the Telegram chat immediately
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="🤖 *Accessing premium portal...*",
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=user_reply_keyboard()
-            )
-        except Exception as kb_err:
-            logger.error(f"Failed to dock custom reply keyboard: {kb_err}")
+        # Send the configured welcome message (and optional GIF/sticker) while
+        # docking the persistent custom Reply Keyboard at the bottom.
+        welcome_text = get_config("welcome_text", "Welcome to the Premium Portal! 🚀") or "Welcome to the Premium Portal! 🚀"
+        welcome_gif = get_config("welcome_gif_id", "").strip()
+        welcome_gif_type = get_config("welcome_gif_type", "animation")
+        sent_welcome = False
+        if welcome_gif:
+            try:
+                if welcome_gif_type == "sticker":
+                    await context.bot.send_sticker(chat_id=chat_id, sticker=welcome_gif)
+                    # A sticker cannot carry a caption, so send the text next.
+                else:
+                    await context.bot.send_animation(
+                        chat_id=chat_id,
+                        animation=welcome_gif,
+                        caption=welcome_text,
+                        parse_mode=ParseMode.MARKDOWN,
+                        reply_markup=user_reply_keyboard(),
+                    )
+                    sent_welcome = True
+            except Exception as gif_err:
+                logger.warning(f"Could not send welcome GIF/sticker: {gif_err}")
+
+        if not sent_welcome:
+            try:
+                await _send_text_markdown(
+                    context.bot, chat_id, welcome_text,
+                    reply_markup=user_reply_keyboard(),
+                )
+            except Exception as kb_err:
+                logger.error(f"Failed to send welcome message: {kb_err}")
 
         await deliver_content(update, context)
 
@@ -616,6 +740,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
+    if await _block_banned(update):
+        return
+
     data = query.data
 
     if data == "download_apk":
@@ -623,7 +750,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "my_stats":
         await _show_stats(update, context)
     elif data == "show_content":
-        await deliver_content(update, context)
+        await deliver_content(update, context, demo_only=True)
     else:
         logger.warning(f"Unknown callback data: {data}")
 
@@ -653,18 +780,16 @@ async def _show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user.downloaded_apk:
             stats_intro += f"📱 APK Downloaded: *Yes* {downloaded_emoji}\n"
         else:
-            stats_intro += f"📱 APK Downloaded: *Not yet* — tap 📱 Download APK below!\n"
+            stats_intro += "📱 APK Downloaded: *Not yet* — tap 📱 Download APK below!\n"
         stats_intro += (
             f"👥 Total APK Downloads: *{total_downloads} users*\n"
             f"🔥 Visits Streak: *{user.streak_count} days*\n"
-            f"\n💡 _Keep visiting to stay updated!_"
+            "\n💡 _Keep visiting to stay updated!_"
         )
         msg = stats_intro
 
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=msg,
-            parse_mode=ParseMode.MARKDOWN,
+        await _send_text_markdown(
+            context.bot, chat_id, msg,
             reply_markup=stats_keyboard(),
         )
 
@@ -674,10 +799,18 @@ async def _show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         session.close()
 
 
+async def _handle_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User changed their mind and wants to see the demo content."""
+    await deliver_content(update, context, demo_only=True)
+
+
 async def user_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle text message inputs matching the custom bottom Reply Keyboard buttons."""
     message = update.message
     if not message or not message.text:
+        return
+
+    if await _block_banned(update):
         return
 
     text = message.text.strip()
@@ -685,7 +818,7 @@ async def user_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "Download APK" in text or "download apk" in text:
         await send_apk_to_user(update, context)
     elif "Demo" in text or "demo" in text or "See Content" in text or "Content Again" in text:
-        await deliver_content(update, context)
+        await deliver_content(update, context, demo_only=True)
     elif "changed my mind" in text.lower():
         await _handle_yes(update, context)
 
@@ -707,27 +840,50 @@ def get_admin_role(user_id: int) -> str:
     return "admin"
 
 
+def is_user_banned(user_id: int) -> bool:
+    """Return True for banned regular users. Admins are never locked out."""
+    if is_admin(user_id):
+        return False
+    session = Session()
+    try:
+        user = session.get(User, user_id)
+        return bool(user and user.is_banned)
+    except Exception:
+        return False
+    finally:
+        session.close()
+
+
+async def _block_banned(update: Update) -> bool:
+    """Send a ban notice and return True when the sender is banned."""
+    user = update.effective_user
+    if not user or not is_user_banned(user.id):
+        return False
+    message = update.effective_message
+    if message:
+        try:
+            await message.reply_text("🚫 Your access to this bot has been revoked.")
+        except Exception:
+            pass
+    return True
+
+
 async def _make_sub_admin(message, target_id, target_name, target_username, adder_id):
-    fb_request("PUT", f"sub_admins/{target_id}", {
-        "telegram_id": target_id,
-        "name": target_name or "Sub Admin",
-        "username": target_username or "",
-        "role": "admin",
-        "added_by": adder_id,
-        "added_at": datetime.utcnow().isoformat(),
-        "is_active": True,
-    })
-    auth_username = target_username or f"user_{target_id}"
-    fb_request("PUT", f"sub_admin_auth/{auth_username}", {
-        "username": auth_username,
-        "password": "subadmin123",
-        "telegram_id": target_id,
-        "role": "admin",
-    })
+    auth_username = (target_username or "").strip().lstrip("@") or f"user_{target_id}"
+    temp_password = secrets.token_urlsafe(9)
+    add_sub_admin(
+        int(target_id),
+        target_name or "Sub Admin",
+        auth_username,
+        temp_password,
+        added_by=adder_id,
+    )
     await message.reply_text(
         f"✅ *{target_name or 'User'} is now a Sub Admin!*\n\n"
-        f"Default login: username `{auth_username}`, password `subadmin123`\n"
-        f"Tell them to send /admin to access the panel.",
+        f"Login username: `{auth_username}`\n"
+        f"Temporary password: `{temp_password}`\n\n"
+        f"Tell them to send /admin to access the panel. "
+        f"Share this password privately and change it after first login.",
         parse_mode=ParseMode.MARKDOWN
     )
 
@@ -744,7 +900,6 @@ async def _safe_edit(query, text, **kwargs):
 
 async def _remove_sub_admin_render(query, user_id, chat_id):
     fb_request("PUT", f"sub_admins/{user_id}", {"is_active": False})
-    await query.answer("Sub-admin removed.")
     sub_admin_data = fb_request("GET", "sub_admins") or {}
     msg_lines = ["👥 *Sub Admins:*\n"]
     keyboard_buttons = []
@@ -774,7 +929,6 @@ async def admin_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     message = update.message
-    chat_id = update.effective_chat.id
 
     # Check if super admin is adding a sub-admin (via forward or paste user ID)
     if context.user_data.get("awaiting_sub_admin_forward"):
@@ -808,7 +962,30 @@ async def admin_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     file_name = None
     detected_label = ""
 
-    if message.document:
+    # Check animation BEFORE document: Telegram often attaches a document
+    # object to GIF/animation messages, which previously misclassified them.
+    if message.animation:
+        animation = message.animation
+        file_id = animation.file_id
+        content_type = "animation"
+        file_name = animation.file_name or "animation.mp4"
+        detected_label = "🎞️ GIF / Animation"
+
+    elif message.sticker:
+        sticker = message.sticker
+        file_id = sticker.file_id
+        content_type = "sticker"
+        file_name = "sticker.webp"
+        detected_label = "😀 Sticker"
+
+    elif message.video_note:
+        video_note = message.video_note
+        file_id = video_note.file_id
+        content_type = "video_note"
+        file_name = "video_note.mp4"
+        detected_label = "⭕ Video Note"
+
+    elif message.document:
         doc = message.document
         file_id = doc.file_id
         file_name = doc.file_name or "file"
@@ -843,12 +1020,6 @@ async def admin_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         file_name = message.audio.file_name or "audio.mp3"
         detected_label = "🎤 Audio"
 
-    elif message.animation:
-        file_id = message.animation.file_id
-        content_type = "image"
-        file_name = "animation.gif"
-        detected_label = "🎞️ GIF / Animation"
-
     if not file_id:
         return
 
@@ -856,6 +1027,7 @@ async def admin_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if context.user_data.get("awaiting_app_icon"):
         context.user_data.pop("awaiting_app_icon", None)
         set_config("apk_icon_file_id", file_id)
+        set_config("apk_icon_type", content_type or "image")
         await message.reply_text(
             f"✅ *App Icon Updated successfully!*\n\n"
             f"File ID: `{file_id}`\n"
@@ -955,13 +1127,15 @@ async def admin_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 file_name=file_name,
                 caption=message.caption or "Check out the exclusive demo! 🌸",
                 is_active=True,
+                is_demo=True,
                 order_index=1,
             )
             session.add(new_demo)
             session.commit()
 
-            if content_type == "image" and file_name.endswith(".gif"):
+            if content_type in ("animation", "sticker"):
                 set_config("welcome_gif_id", file_id)
+                set_config("welcome_gif_type", content_type)
 
             await message.reply_text(
                 f"🌸 *Demo Content Added successfully!*\n\n"
@@ -1239,11 +1413,11 @@ async def admin_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             ])
 
             await message.reply_text(
-                f"📢 *Broadcast Text Content Saved!*\n\n"
-                f"Choose how to include the APK with this broadcast:\n"
-                f"• 📲 **Send APK Directly**: Users receive the actual `.apk` file directly\n"
-                f"• 🔘 **Attach APK Button**: Adds a 'Download App' button below\n"
-                f"• ❌ **No APK**: Broadcast text only",
+                "📢 *Broadcast Text Content Saved!*\n\n"
+                "Choose how to include the APK with this broadcast:\n"
+                "• 📲 **Send APK Directly**: Users receive the actual `.apk` file directly\n"
+                "• 🔘 **Attach APK Button**: Adds a 'Download App' button below\n"
+                "• ❌ **No APK**: Broadcast text only",
                 parse_mode=ParseMode.MARKDOWN,
                 reply_markup=keyboard
             )
@@ -1354,6 +1528,7 @@ async def admin_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 text_content=url,
                 caption="🔗 *Click below to open:*",
                 is_active=True,
+                is_demo=True,
                 order_index=999,
             )
             session.add(new_link)
@@ -1435,7 +1610,7 @@ async def _launch_broadcast(context, chat_id):
             caption=bc_caption,
             content_text=bc_text,
             has_apk_button=has_apk_button,
-            apk_button_text="⬇️ Download App",
+            apk_button_text=get_config("apk_button_text", "⬇️ Download App"),
             link_url=link_url,
             link_text=link_text or "🔗 Open Link",
             status="pending"
@@ -1507,6 +1682,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 file_name=file_name,
                 caption=caption or None,
                 is_active=True,
+                is_demo=False,
                 order_index=max_order + 1,
             )
             session.add(new_item)
@@ -1525,6 +1701,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 file_name=file_name,
                 caption=caption or "Here is your exclusive demo content! 🌸",
                 is_active=True,
+                is_demo=True,
                 order_index=1,
             )
             session.add(new_demo)
@@ -1597,6 +1774,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                     caption=item["caption"],
                     text_content=item["text_content"],
                     is_active=True,
+                    is_demo=True,
                     order_index=idx + 1,
                 )
                 session.add(new_demo)
@@ -1638,7 +1816,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
         elif data == "admin_manage_demo":
             all_items = session.query(Content).filter_by(is_active=True).all()
-            demo_items = [c for c in all_items if c.content_type != "apk"]
+            demo_items = [c for c in all_items if c.is_demo or c.content_type == "apk_demo"]
             if not demo_items:
                 await _safe_edit(query, "🌸 *Demo is empty.*\n\nUse the buttons below to add content.", reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("🌸 Set Demo 🌸", callback_data="admin_prompt_demo")],
@@ -1653,7 +1831,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                         lbl += f": {item.text_content[:30]}"
                     elif item.file_name:
                         lbl += f" — {item.file_name}"
-                    lines.append(f"  {i}. `{item.content_type}` — {item.text_content[:40] if item.text_content else item.file_id[:20]}")
+                    detail = item.text_content[:40] if item.text_content else (item.file_id[:20] if item.file_id else "—")
+                    lines.append(f"  {i}. `{item.content_type}` — {detail}")
                     keyboard.append([InlineKeyboardButton(f"❌ Remove #{i}", callback_data=f"admin_remove_demo_item_{item.id}")])
                 keyboard.append([InlineKeyboardButton("🌸 Add More 🌸", callback_data="admin_prompt_demo"), InlineKeyboardButton("◀️ Back", callback_data="admin_back_to_panel")])
                 await _safe_edit(query, "\n".join(lines), reply_markup=InlineKeyboardMarkup(keyboard))
@@ -1673,8 +1852,9 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             all_items = session.query(Content).filter_by(is_active=True).all()
             count = 0
             for c in all_items:
-                if c.content_type != "apk":
+                if c.is_demo or c.content_type == "apk_demo":
                     c.is_active = False
+                    c.is_demo = False
                     session.add(c)
                     count += 1
             session.commit()
@@ -1685,11 +1865,9 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             item = session.get(Content, remove_id)
             if item:
                 item.is_active = False
+                item.is_demo = False
                 session.add(item)
                 session.commit()
-                await query.answer("✅ Item removed from demo.")
-            else:
-                await query.answer("⚠️ Item not found.")
             text, _ = get_admin_panel_details(user_id=user.id)
             keyboard = admin_panel_keyboard(get_config("demo_enabled", "true").lower() == "true", get_config("bot_enabled", "true").lower() == "true", get_admin_role(user.id))
             try:
@@ -1700,12 +1878,10 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         elif data == "admin_add_apk_to_demo":
             active_apk = session.query(Content).filter_by(is_active=True, content_type="apk").order_by(Content.id.desc()).first()
             if not active_apk:
-                await query.answer("⚠️ No active APK found.")
                 await context.bot.send_message(chat_id=chat_id, text="⚠️ No active APK found. Upload an APK file first!")
             else:
                 existing = session.query(Content).filter_by(is_active=True, content_type="apk_demo").all()
                 if existing:
-                    await query.answer("✅ APK already in demo.")
                     await context.bot.send_message(chat_id=chat_id, text="✅ *APK is already in the demo sequence!*")
                 else:
                     new_item = Content(
@@ -1714,11 +1890,12 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                         file_name=active_apk.file_name,
                         caption="📱 *Here is your exclusive download!*",
                         is_active=True,
+                        is_demo=True,
                         order_index=999,
                     )
                     session.add(new_item)
                     session.commit()
-                    await _safe_edit(query, f"✅ *APK added to demo sequence!*\n\nUsers will receive the APK during the demo flow.")
+                    await _safe_edit(query, "✅ *APK added to demo sequence!*\n\nUsers will receive the APK during the demo flow.")
 
         elif data in ("admin_toggle_demo", "admin_toggle_maintenance"):
             if data == "admin_toggle_demo":
@@ -1775,7 +1952,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
                 file_id=active_apk.file_id,
                 caption=active_apk.changelog or "New APK Update is live! 🚀",
                 has_apk_button=True,
-                apk_button_text="⬇️ Download App",
+                apk_button_text=get_config("apk_button_text", "⬇️ Download App"),
                 status="pending"
             )
             session.add(broadcast_job)
@@ -1958,7 +2135,7 @@ def get_admin_panel_details(user_id: int = 0):
         app_status = "Set" if active_apk else "Not set"
         app_name = active_apk.file_name if active_apk else "None"
 
-        active_demo = session.query(Content).filter(Content.content_type != "apk", Content.is_active == True).first()
+        active_demo = session.query(Content).filter(Content.is_demo == True, Content.is_active == True).first()
         demo_status = "Set" if active_demo else "Not set"
 
         demo_on = get_config("demo_enabled", "true").lower() == "true"

@@ -10,8 +10,13 @@ import sqlite3
 from datetime import datetime
 from db import init_db, DB_PATH
 
-FIREBASE_URL = os.environ.get("FIREBASE_URL", "https://th-june-76ac5-default-rtdb.firebaseio.com")
-FIREBASE_SECRET = os.environ.get("FIREBASE_SECRET", "cjSEmrx1jKj8vbZdBd34gZ1Zb8aAFbR5UuF8lMtr")
+FIREBASE_URL = os.environ.get("FIREBASE_URL", "").strip()
+FIREBASE_SECRET = os.environ.get("FIREBASE_SECRET", "").strip()
+
+if not FIREBASE_URL or not FIREBASE_SECRET:
+    raise SystemExit(
+        "FIREBASE_URL and FIREBASE_SECRET must be set in the environment before running this one-time migration."
+    )
 
 
 def fb_fetch(path):

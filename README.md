@@ -1,67 +1,186 @@
-# ⚡ NexusBot VPS Edition (100k+ Scale)
+# ⚡ NexusBot VPS Edition
 
-High-performance Telegram bot engine optimized for VPS hosting.
-**No domain, no SSL, and no DNS required!**
-Completely stripped of slow external Firebase HTTP calls and referral delays. Capable of instant (< 30ms) responses and handling 100k+ active users.
+High-performance Telegram bot + web admin panel optimized for a single VPS.
+**No domain, no SSL, and no DNS required.**
 
-## 🚀 Key Improvements in this VPS Edition
-* **Zero Domain / Zero SSL Required**: Runs in high-speed Long-Polling mode. No need to buy domains, set up DNS, or configure SSL certificates.
-* **Direct Web Admin Access**: Access your admin dashboard directly from any browser at `http://YOUR_VPS_IP:8000/admin`.
-* **Zero Firebase**: Replaced with local **SQLite in WAL (Write-Ahead Logging) mode**, executing indexed queries in **0.1ms** directly on NVMe SSD.
-* **No Referral Bottlenecks**: Completely removed referral code generation and multi-megabyte full-table user scans.
-* **Smart Admin Alerts**: Real-time alerts with auto-surge batching, ensuring 0ms delay for users and no Telegram 429 flood blocks.
-* **RAM Caching**: Active configurations (`bot_enabled`, welcome messages, etc.) are cached in memory for sub-millisecond responses.
-* **Direct APK Broadcasting**: Choose between sending the actual `.apk` file directly or attaching a download button.
+The bot uses SQLite in WAL mode for fast local storage, long-polling for Telegram updates, and an embedded Flask admin panel. It is designed for simple, low-maintenance deployments while still being safe to expose on a private/VPS network.
 
 ---
 
-## 🛠️ 3-Minute Quickstart on Ubuntu VPS
+## Features
 
-### 1. Install System Packages
+- **Zero-domain mode** — long-polling bot; open the panel at `http://YOUR_VPS_IP:8000/admin`.
+- **SQLite WAL storage** — no Firebase, no external database, no network round-trips.
+- **General + demo content** — keep onboarding content separate from the demo sequence.
+- **Rich content support** — text, image, video, animation/GIF, sticker, voice, audio, video note, document, link, APK.
+- **APK manager** — upload a new APK by file ID, auto-increment versions, archive old builds, and broadcast updates.
+- **Broadcast engine** — text/media broadcasts with APK buttons, link buttons, live progress, retries, and banned-user filtering.
+- **Admin panel** — users, content, APK, broadcasts, settings, sub-admins, CSRF protection, and login throttling.
+- **Sub-admins** — hashed passwords, super-admin-only admin management, and Telegram access.
+- **Maintenance mode + banned-user blocking**.
+
+---
+
+## Quickstart (Ubuntu VPS)
+
+### 1. Install system packages
+
 ```bash
 sudo apt update && sudo apt upgrade -y
-sudo apt install -y python3 python3-pip python3-venv git
+sudo apt install -y python3 python3-pip python3-venv git openssl
 ```
 
-### 2. Clone Your Repo and Set Up Virtual Environment
+### 2. Clone and install
+
 ```bash
-cd /opt
-git clone https://github.com/freebase1292-eng/Viral-Hub-bot-vps.git nexusbot-vps
-cd nexusbot-vps
+sudo mkdir -p /opt/nexusbot-vps
+sudo chown "$USER":"$USER" /opt/nexusbot-vps
+git clone https://github.com/freebase1292-eng/Viral-Hub-bot-vps.git /opt/nexusbot-vps
+cd /opt/nexusbot-vps
 
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Configure Your Bot Credentials
-Paste this entire block into your terminal (replace with your Bot Token and Admin ID):
+### 3. Create the `.env` file
+
+Copy the example and fill in your own values. **Never commit `.env`.**
+
 ```bash
-cat << 'EOF' > /opt/nexusbot-vps/.env
-BOT_TOKEN=8785727322:AAFwMrQBFR2siX7eudS_n4kQSkMPny0zIiU
-ADMIN_TELEGRAM_ID=8756082851
-ADMIN_USERNAME=admin
-ADMIN_SECRET=ChangeThisToAStrongPassword123!
-SECRET_KEY=nexusbot_secure_random_key_change_me
-PORT=8000
-ENABLE_JOIN_ALERTS=true
-EOF
+cp .env.example .env
+nano .env
 ```
 
-### 4. (Optional) Migrate Existing 10,000 Users from Firebase
+Generate strong secrets:
+
 ```bash
+openssl rand -base64 32   # ADMIN_SECRET
+openssl rand -hex 32      # SECRET_KEY
+```
+
+Your `.env` should look like:
+
+```dotenv
+BOT_TOKEN=123456789:your-real-bot-token
+ADMIN_TELEGRAM_ID=123456789
+ADMIN_USERNAME=admin
+ADMIN_SECRET=<output of openssl rand -base64 32>
+SECRET_KEY=<output of openssl rand -hex 32>
+PORT=8000
+COOKIE_SECURE=false
+```
+
+`COOKIE_SECURE=false` is required when accessing the panel over plain HTTP on an IP address. Set it to `true` only behind HTTPS.
+
+### 4. Start the service
+
+The included unit file expects a dedicated `nexusbot` user:
+
+```bash
+sudo useradd --system --home /opt/nexusbot-vps --shell /usr/sbin/nologin nexusbot
+sudo chown -R nexusbot:nexusbot /opt/nexusbot-vps
+sudo chmod 600 /opt/nexusbot-vps/.env
+
+sudo cp nexusbot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now nexusbot
+sudo systemctl status nexusbot
+```
+
+Open `http://YOUR_VPS_IP:8000/admin` and log in with `ADMIN_USERNAME` / `ADMIN_SECRET`.
+
+> If you prefer to run as your own user, edit `User=` and `Group=` in `nexusbot.service` and make sure that user owns `/opt/nexusbot-vps`.
+
+---
+
+## Optional: Nginx + HTTPS
+
+The panel works directly on port 8000, but a reverse proxy is recommended if you have a domain:
+
+```bash
+sudo cp nginx.conf /etc/nginx/sites-available/nexusbot
+sudo ln -s /etc/nginx/sites-available/nexusbot /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d yourbotdomain.com
+```
+
+Then set `COOKIE_SECURE=true` in `.env` and restart the service.
+
+If you only use the IP, restrict port 8000 with your firewall:
+
+```bash
+sudo ufw allow from YOUR_ADMIN_IP to any port 8000 proto tcp
+sudo ufw enable
+```
+
+---
+
+## One-time Firebase migration (optional)
+
+The old Firebase importer is still available, but it now requires credentials from the environment:
+
+```bash
+export FIREBASE_URL="https://your-project-default-rtdb.firebaseio.com"
+export FIREBASE_SECRET="your-firebase-database-secret"
 python3 migrate_firebase.py
 ```
 
-### 5. Start the 24/7 Service
+Remove the environment variables and delete the Firebase secret after migrating. The bot itself no longer uses Firebase.
+
+---
+
+## Admin panel notes
+
+- **Content Manager** — add/edit general and demo content, links, documents, GIFs, stickers, and APKs.
+- **Demo toggle** — turning demo off hides only demo content; general onboarding content still works.
+- **Broadcast** — the Telegram admin panel supports multi-media sequences, direct APK sending, APK buttons, and link buttons.
+- **Sub-admins** — created from the web panel or by forwarding a user to the bot. Passwords are hashed with Werkzeug.
+- **CSRF** — all admin POST forms include a token automatically.
+- **Login throttling** — repeated failures are temporarily blocked per IP.
+
+---
+
+## Security checklist
+
+- [ ] Rotate any bot token, admin password, `SECRET_KEY`, or Firebase secret that was ever committed to git.
+- [ ] Keep `.env` out of git (`.gitignore` already covers it).
+- [ ] Use a long random `ADMIN_SECRET` and `SECRET_KEY`.
+- [ ] Run the service as a non-root user.
+- [ ] Restrict port 8000 to your own IP, or put the panel behind HTTPS.
+- [ ] Remove old secrets from git history if they were previously pushed (BFG Repo-Cleaner or `git filter-repo`).
+
+---
+
+## Local development / testing
+
 ```bash
-sudo cp nexusbot.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable nexusbot
-sudo systemctl start nexusbot
+cp .env.example .env
+# Fill in BOT_TOKEN, or disable Telegram for web-only tests:
+export NEXUSBOT_SKIP_BOT=1
+python3 main.py
 ```
 
-**That's it! Your bot is now LIVE!**
-* Open Telegram and send `/start` to your bot.
-* Access your Web Admin Panel directly from your browser at:
-  `http://YOUR_VPS_IP:8000/admin`
+The web panel runs at `http://127.0.0.1:8000/admin`.
+
+Useful checks:
+
+```bash
+python3 -m py_compile *.py
+python3 -m pyflakes *.py
+```
+
+---
+
+## Project layout
+
+| File | Purpose |
+| --- | --- |
+| `main.py` | Flask admin panel, webhook/polling startup, CSRF, auth |
+| `bot.py` | Telegram handlers, content delivery, admin bot panel |
+| `db.py` | SQLite models, query layer, sessions, migrations |
+| `broadcast.py` | Background broadcast worker |
+| `templates.py` | Embedded Jinja templates (zero-folder deploy) |
+| `nexusbot.service` | systemd unit |
+| `nginx.conf` | Optional reverse-proxy config |
+| `migrate_firebase.py` | Optional one-time Firebase importer |

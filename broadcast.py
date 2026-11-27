@@ -131,6 +131,8 @@ async def execute_broadcast(broadcast_id: int, bot_token: str):
                             is_multi = True
                     except Exception:
                         pass
+                if is_multi:
+                    title_lbl = "Multi-Media Broadcast"
 
                 apk_name_line = ""
                 if broadcast.message_type == "apk":
@@ -206,6 +208,18 @@ async def _send_to_user(
                 "caption": broadcast.caption, "text": broadcast.content_text
             }]
 
+        async def send_media(method_name: str, **kwargs):
+            """Send media, retrying without Markdown if a caption is invalid."""
+            method = getattr(bot, method_name)
+            try:
+                await method(chat_id=user_id, **kwargs)
+            except BadRequest as media_err:
+                if "parse" in str(media_err).lower() and "parse_mode" in kwargs:
+                    kwargs.pop("parse_mode")
+                    await method(chat_id=user_id, **kwargs)
+                else:
+                    raise
+
         for idx, item in enumerate(items):
             msg_type = item.get("type", "text")
             file_id = item.get("file_id")
@@ -214,6 +228,8 @@ async def _send_to_user(
             item_markup = reply_markup if idx == len(items) - 1 else None
 
             if msg_type == "text":
+                if not text:
+                    continue
                 try:
                     await bot.send_message(chat_id=user_id, text=text, parse_mode=ParseMode.MARKDOWN, reply_markup=item_markup)
                 except BadRequest as parse_err:
@@ -222,15 +238,37 @@ async def _send_to_user(
                     else:
                         raise
             elif msg_type == "image":
-                await bot.send_photo(chat_id=user_id, photo=file_id, caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=item_markup)
+                if not file_id:
+                    continue
+                await send_media("send_photo", photo=file_id, caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=item_markup)
+            elif msg_type == "animation":
+                if not file_id:
+                    continue
+                await send_media("send_animation", animation=file_id, caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=item_markup)
+            elif msg_type == "sticker":
+                if not file_id:
+                    continue
+                await send_media("send_sticker", sticker=file_id, reply_markup=item_markup)
             elif msg_type == "video":
-                await bot.send_video(chat_id=user_id, video=file_id, caption=caption, parse_mode=ParseMode.MARKDOWN, supports_streaming=True, reply_markup=item_markup)
+                if not file_id:
+                    continue
+                await send_media("send_video", video=file_id, caption=caption, parse_mode=ParseMode.MARKDOWN, supports_streaming=True, reply_markup=item_markup)
+            elif msg_type == "video_note":
+                if not file_id:
+                    continue
+                await send_media("send_video_note", video_note=file_id, reply_markup=item_markup)
             elif msg_type == "voice":
-                await bot.send_voice(chat_id=user_id, voice=file_id, caption=caption, reply_markup=item_markup)
+                if not file_id:
+                    continue
+                await send_media("send_voice", voice=file_id, caption=caption, reply_markup=item_markup)
             elif msg_type == "audio":
-                await bot.send_audio(chat_id=user_id, audio=file_id, caption=caption, reply_markup=item_markup)
+                if not file_id:
+                    continue
+                await send_media("send_audio", audio=file_id, caption=caption, reply_markup=item_markup)
             elif msg_type in ("apk", "document"):
-                await bot.send_document(chat_id=user_id, document=file_id, caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=item_markup)
+                if not file_id:
+                    continue
+                await send_media("send_document", document=file_id, caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=item_markup)
 
         return True
     except TelegramError as e:
