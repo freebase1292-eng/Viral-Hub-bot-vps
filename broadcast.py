@@ -6,12 +6,14 @@ from telegram import Bot, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.error import TelegramError, BadRequest
 from telegram.constants import ParseMode
 
-from db import Session, Broadcast, Content
+from db import Session, Broadcast, Content, mark_user_blocked
 
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
-CHUNK_SIZE = 20
+# Keep broadcasts below Telegram's global rate limit so live commands remain
+# responsive while a large broadcast is running.
+CHUNK_SIZE = 6
 CHUNK_SLEEP = 1.0
 
 
@@ -273,7 +275,14 @@ async def _send_to_user(
         return True
     except TelegramError as e:
         err_msg = str(e).lower()
-        if any(x in err_msg for x in ["blocked", "deactivated", "not found", "chat not found"]):
+        if any(x in err_msg for x in [
+            "blocked", "deactivated", "not found", "chat not found",
+            "forbidden", "can't initiate", "cannot initiate",
+        ]):
+            try:
+                mark_user_blocked(user_id)
+            except Exception as mark_err:
+                logger.debug(f"Could not mark {user_id} as blocked: {mark_err}")
             return False
         if "429" in err_msg or "too many requests" in err_msg:
             retry_after = 2

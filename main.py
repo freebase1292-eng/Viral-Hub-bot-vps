@@ -31,6 +31,10 @@ from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, filters
 )
+try:
+    from telegram.ext import AIORateLimiter
+except ImportError:  # optional dependency
+    AIORateLimiter = None
 
 from db import (
     Session as DBSession, User, Content, Broadcast,
@@ -49,6 +53,11 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger(__name__)
+
+# Avoid logging every Telegram HTTP request; during viral traffic this is a
+# large amount of disk I/O and makes real errors hard to find.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 # Auto-derive the public URL: RENDER_EXTERNAL_URL is provided automatically by Render.
@@ -120,11 +129,36 @@ def get_ptb_app() -> Application:
     if _ptb_app is None:
         with _ptb_app_lock:
             if _ptb_app is None:
-                _ptb_app = (
+                builder = (
                     Application.builder()
                     .token(BOT_TOKEN)
-                    .build()
+                    # A slow /start must not block every other user's command.
+                    .concurrent_updates(32)
+                    # PTB defaults to one HTTP connection, which serializes
+                    # all Telegram API calls under load.
+                    .connection_pool_size(64)
+                    .pool_timeout(20.0)
+                    .connect_timeout(10.0)
+                    .read_timeout(30.0)
+                    .write_timeout(30.0)
+                    .media_write_timeout(120.0)
+                    .get_updates_connection_pool_size(8)
+                    .get_updates_pool_timeout(15.0)
+                    .get_updates_connect_timeout(10.0)
+                    .get_updates_read_timeout(30.0)
+                    .get_updates_write_timeout(30.0)
                 )
+                if AIORateLimiter is not None:
+                    builder = builder.rate_limiter(
+                        AIORateLimiter(
+                            overall_max_rate=25,
+                            overall_time_period=1.0,
+                            group_max_rate=20,
+                            group_time_period=60.0,
+                            max_retries=2,
+                        )
+                    )
+                _ptb_app = builder.build()
                 register_handlers(_ptb_app)
     return _ptb_app
 
@@ -874,10 +908,11 @@ def index():
 # ══════════════════════════════════════════════════════════════════════
 
 _bot_mode = None
+_polling_future = None
 
 
 def start_bot_engine():
-    global _bot_mode
+    global _bot_mode, _polling_future
     if not BOT_TOKEN or os.environ.get("NEXUSBOT_SKIP_BOT", "0") == "1":
         _bot_mode = "disabled"
         logging.warning("Telegram engine disabled (missing BOT_TOKEN or NEXUSBOT_SKIP_BOT=1).")
@@ -923,8 +958,10 @@ def start_bot_engine():
             except Exception:
                 pass
 
-        fut = asyncio.run_coroutine_threadsafe(polling_main(), loop)
-        fut.add_done_callback(_log_polling_error)
+        # Keep a strong reference; otherwise asyncio may garbage-collect the
+        # still-pending polling wrapper and log "Task was destroyed".
+        _polling_future = asyncio.run_coroutine_threadsafe(polling_main(), loop)
+        _polling_future.add_done_callback(_log_polling_error)
 
     else:
         _bot_mode = "webhook"

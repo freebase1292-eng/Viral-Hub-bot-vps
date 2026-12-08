@@ -136,6 +136,7 @@ class User:
     joined_at = Column("joined_at")
     last_active = Column("last_active")
     is_banned = Column("is_banned")
+    is_blocked = Column("is_blocked")
     streak_count = Column("streak_count")
     streak_last_date = Column("streak_last_date")
     downloaded_apk = Column("downloaded_apk")
@@ -149,6 +150,7 @@ class User:
         self.joined_at = parse_date(kwargs.get("joined_at")) or datetime.utcnow()
         self.last_active = parse_date(kwargs.get("last_active")) or datetime.utcnow()
         self.is_banned = bool(kwargs.get("is_banned", False))
+        self.is_blocked = bool(kwargs.get("is_blocked", False))
         self.streak_count = int(kwargs.get("streak_count", 0))
         self.streak_last_date = parse_date(kwargs.get("streak_last_date"))
         self.downloaded_apk = bool(kwargs.get("downloaded_apk", False))
@@ -170,6 +172,7 @@ class User:
             "joined_at": format_date(self.joined_at),
             "last_active": format_date(self.last_active),
             "is_banned": int(self.is_banned),
+            "is_blocked": int(self.is_blocked),
             "streak_count": self.streak_count,
             "streak_last_date": format_date(self.streak_last_date),
             "downloaded_apk": int(self.downloaded_apk)
@@ -577,10 +580,19 @@ class SQLiteSession:
     def get_user_ids(self, only_active=True):
         conn = get_connection()
         if only_active:
-            rows = conn.execute("SELECT id FROM users WHERE is_banned = 0").fetchall()
+            rows = conn.execute(
+                "SELECT id FROM users WHERE is_banned = 0 AND is_blocked = 0"
+            ).fetchall()
         else:
             rows = conn.execute("SELECT id FROM users").fetchall()
         return [r["id"] for r in rows]
+
+
+def mark_user_blocked(user_id: int):
+    """Remember users who blocked the bot so broadcasts skip them."""
+    conn = get_connection()
+    with conn:
+        conn.execute("UPDATE users SET is_blocked = 1 WHERE id = ?", (user_id,))
 
 
 def Session():
@@ -746,6 +758,7 @@ def init_db():
             joined_at TEXT,
             last_active TEXT,
             is_banned INTEGER DEFAULT 0,
+            is_blocked INTEGER DEFAULT 0,
             streak_count INTEGER DEFAULT 0,
             streak_last_date TEXT,
             downloaded_apk INTEGER DEFAULT 0
@@ -780,9 +793,11 @@ def init_db():
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
+        ensure_column("users", "is_blocked", "INTEGER DEFAULT 0")
         ensure_column("contents", "is_demo", "INTEGER DEFAULT 0")
         ensure_column("contents", "link_url", "TEXT")
         ensure_column("contents", "link_text", "TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_blocked ON users(is_blocked);")
 
         conn.execute("""
         CREATE TABLE IF NOT EXISTS broadcasts (

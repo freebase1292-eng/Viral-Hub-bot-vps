@@ -18,6 +18,7 @@ The bot uses SQLite in WAL mode for fast local storage, long-polling for Telegra
 - **Admin panel** — users, content, APK, broadcasts, settings, sub-admins, CSRF protection, and login throttling.
 - **Sub-admins** — hashed passwords, super-admin-only admin management, and Telegram access.
 - **Maintenance mode + banned-user blocking**.
+- **High-load ready** — concurrent update processing, background media delivery, a global Telegram rate limiter, and automatic pruning of users who blocked the bot.
 
 ---
 

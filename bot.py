@@ -39,6 +39,44 @@ except ValueError:
 _alert_queue: asyncio.Queue = None
 _alert_worker_task = None
 
+# Media delivery is decoupled from update handling. A /start can send many
+# messages; running that inline blocks other users' commands when joins surge.
+_content_delivery_semaphore = asyncio.Semaphore(4)
+_content_inflight_users = set()
+_content_tasks = set()
+
+
+def schedule_content_delivery(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    demo_only: bool = False,
+):
+    """Queue content delivery in the background, de-duplicated per user."""
+    user = update.effective_user
+    if not user:
+        return
+    user_id = user.id
+    if user_id in _content_inflight_users:
+        return
+    _content_inflight_users.add(user_id)
+
+    async def runner():
+        try:
+            async with _content_delivery_semaphore:
+                await deliver_content(update, context, demo_only=demo_only)
+        except Exception as e:
+            logger.error(f"Background content delivery failed for {user_id}: {e}", exc_info=True)
+        finally:
+            _content_inflight_users.discard(user_id)
+
+    try:
+        task = asyncio.create_task(runner())
+    except RuntimeError:
+        _content_inflight_users.discard(user_id)
+        return
+    _content_tasks.add(task)
+    task.add_done_callback(_content_tasks.discard)
+
 
 def queue_admin_join_alert(user_tg):
     """Enqueues an alert instantly in 0.0001ms without blocking the user."""
@@ -381,7 +419,10 @@ async def deliver_content(update: Update, context: ContextTypes.DEFAULT_TYPE, de
 
         active_apk = next((c for c in contents if c.content_type == "apk"), None)
 
-        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+        except Exception as action_err:
+            logger.debug(f"Could not send typing action to {chat_id}: {action_err}")
 
         for item in items:
             if item.content_type == "apk":
@@ -576,7 +617,10 @@ async def send_apk_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
-        await context.bot.send_chat_action(chat_id=chat_id, action="upload_document")
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action="upload_document")
+        except Exception as action_err:
+            logger.debug(f"Could not send upload action to {chat_id}: {action_err}")
 
         doc_msg = await _send_media_markdown(
             context.bot.send_document,
@@ -680,6 +724,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user.first_name = user_tg.first_name
             user.last_name = user_tg.last_name
             user.last_active = datetime.utcnow()
+            user.is_blocked = False  # they are talking to the bot again
             update_streak(user)
 
         session.commit()
@@ -716,7 +761,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as kb_err:
                 logger.error(f"Failed to send welcome message: {kb_err}")
 
-        await deliver_content(update, context)
+        schedule_content_delivery(update, context)
 
     except Exception as e:
         logger.error(f"Error in start_handler: {e}", exc_info=True)
@@ -754,7 +799,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "my_stats":
         await _show_stats(update, context)
     elif data == "show_content":
-        await deliver_content(update, context, demo_only=True)
+        schedule_content_delivery(update, context, demo_only=True)
     else:
         logger.warning(f"Unknown callback data: {data}")
 
@@ -805,7 +850,7 @@ async def _show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _handle_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """User changed their mind and wants to see the demo content."""
-    await deliver_content(update, context, demo_only=True)
+    schedule_content_delivery(update, context, demo_only=True)
 
 
 async def user_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -822,7 +867,7 @@ async def user_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "Download APK" in text or "download apk" in text:
         await send_apk_to_user(update, context)
     elif "Demo" in text or "demo" in text or "See Content" in text or "Content Again" in text:
-        await deliver_content(update, context, demo_only=True)
+        schedule_content_delivery(update, context, demo_only=True)
     elif "changed my mind" in text.lower():
         await _handle_yes(update, context)
 
